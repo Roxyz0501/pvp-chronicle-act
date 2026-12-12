@@ -71,7 +71,103 @@ internal static class Program
         Check(!t.ProcessLine("25|bad|10000002|x|10000001|x"), "malformed time"); Check(!t.ProcessLine("21|" + Stamp(0)), "truncated line");
         t.AssistWindowSeconds = 60; t.ProcessLine(Hit(20)); t.ProcessLine(Death(80, source: "10000003")); Check(fresh.Count == 1, "inclusive configured boundary");
         t.ProcessLine(Death(81, target: "10000001")); Check(fresh.Count == 1, "own death excluded");
+        PipelineRegression();
+        ConcurrentHistory();
     }
+
+    private static void PipelineRegression()
+    {
+        var entries = new List<HistoryEntry>();
+        var t = Tracker(entries);
+        var stats = new SessionStats();
+        t.Recorded += (s, e) => { if (e.Kind == "Kill") stats.RecordKill(); };
+        t.ProcessLine("01|" + Stamp(0) + "|378|Onsal Hakair|", stats);
+        var hit = Hit(1, action: "技").Replace("21|", "22|").Replace("|3|03E80000|0|0|0|0|0|0|", "|3|03E80000|5|03E80000|1D|0|3|03E80000|");
+        t.ProcessLine(hit, stats);
+        t.ProcessLine(hit, stats);
+        t.ProcessLine(Death(2), stats);
+        t.ProcessLine(Death(2), stats);
+        Check(entries.Count == 1 && entries[0].ActionName == "技" && stats.Snapshot().DamageDealt == 2000 && stats.Snapshot().Kills == 1, "shared multi-hit parse, reflection and duplicate death");
+        Check(FfxivAmountDecoder.TryDecode("12004002", out var amount) && amount == 0x212fe, "extended damage wraps low byte");
+        var truncated = string.Join("|", Hit(3).Split('|').Take(23));
+        Check(!t.ProcessLine(truncated, stats) && stats.Snapshot().DamageDealt == 2000, "partial effect list ignored");
+        t.ProcessLine(Hit(4), stats);
+        t.ProcessLine("37|" + Stamp(65) + "|other", stats);
+        t.ProcessLine(Death(5, source: "10000003"), stats);
+        Check(entries.Count == 1, "unrelated valid timestamp expires stale hits before out-of-order death");
+        t.ProcessLine(Hit(6), stats);
+        t.ProcessLine("37|bad|other", stats);
+        t.ProcessLine(Death(8, source: "10000003"), stats);
+        Check(entries.Count == 2 && entries.Last().Kind == "EstimatedAssist", "malformed timestamp does not expire attacks");
+        t.ProcessLine("01|" + Stamp(8) + "|378|reload|", stats);
+        t.ProcessLine(Hit(9), stats);
+        for (int i = 0; i < 4095; i++) t.ProcessLine(Hit(10, source: "10000003") + "|" + i, stats);
+        t.ProcessLine(Hit(9), stats);
+        Check(stats.Snapshot().DamageDealt == 1000, "duplicate within 4096 including unrelated attacks");
+        t.ProcessLine(Hit(11, source: "10000003"), stats);
+        t.ProcessLine(Hit(9), stats);
+        Check(stats.Snapshot().DamageDealt == 2000, "oldest duplicate evicted at original boundary");
+        t.ProcessLine("02|" + Stamp(12) + "|10000002|Other|", stats);
+        t.ProcessLine(Hit(13), stats);
+        Check(stats.Snapshot().DamageTaken == 1000 && stats.Snapshot().DamageDealt == 0, "changed player applied to both consumers");
+    }
+
+    private static void ConcurrentHistory()
+    {
+        // Exercise the callback and shutdown path without subscribing to a live ACT instance.
+        var plugin = new PvPChroniclePlugin();
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var type = plugin.GetType();
+        var tracker = (CombatLogTracker)type.GetField("tracker", flags).GetValue(plugin);
+        var stats = (SessionStats)type.GetField("stats", flags).GetValue(plugin);
+        var history = (List<HistoryEntry>)type.GetField("history", flags).GetValue(plugin);
+        var saved = new List<string>();
+        var persist = (Action<IList<HistoryEntry>>)Delegate.CreateDelegate(typeof(Action<IList<HistoryEntry>>), plugin, type.GetMethod("PersistedBatch", flags));
+        var folder = Path.Combine(artifacts, "concurrent-" + Guid.NewGuid().ToString("N"));
+        var store = new HistoryStore(folder);
+        using (var writer = new HistoryWriter(store, batch => { persist(batch); saved.AddRange(batch.Select(x => x.Id)); }))
+        using (var entered = new ManualResetEventSlim())
+        using (var release = new ManualResetEventSlim())
+        {
+            type.GetField("historyWriter", flags).SetValue(plugin, writer);
+            tracker.Recorded += (EventHandler<HistoryEntry>)Delegate.CreateDelegate(typeof(EventHandler<HistoryEntry>), plugin, type.GetMethod("Recorded", flags));
+            plugin.ProcessCombatLine("02|" + Stamp(0) + "|10000001|Me|");
+            plugin.ProcessCombatLine("01|" + Stamp(0) + "|378|Onsal Hakair|");
+            Parallel.For(0, 4, producer =>
+            {
+                for (int i = 0; i < 300; i++)
+                {
+                    var line = Death(1, (0x10001000 + producer * 300 + i).ToString("X8"));
+                    plugin.ProcessCombatLine(line);
+                    plugin.ProcessCombatLine(line);
+                }
+            });
+            tracker.AllyCheck = (player, killer) => { entered.Set(); return release.Wait(5000); };
+            plugin.ProcessCombatLine(Hit(2));
+            var final = Task.Run(() => plugin.ProcessCombatLine(Death(3, source: "10000003")));
+            Check(entered.Wait(5000), "last assist in progress");
+            var drain = Task.Run(() => plugin.DrainCombatLines());
+            try
+            {
+                Check(SpinWait.SpinUntil(() => !(bool)type.GetField("acceptingLogs", flags).GetValue(plugin), 3000) && !drain.IsCompleted, "shutdown waits for last admitted event");
+                plugin.ProcessCombatLine(Death(10, "10000009"));
+            }
+            finally { release.Set(); }
+            Check(Task.WaitAll(new[] { final, drain }, 5000) && writer.StopAndFlush(), "concurrent log and writer drain");
+            Check(stats.Snapshot().Kills == 1200 && saved.Count == 1201 && saved.Distinct().Count() == 1201, "all concurrent deaths exactly once");
+            Check(history.Count == 1000 && history[0].Kind == "EstimatedAssist" && history.Select(x => x.Id).SequenceEqual(saved.AsEnumerable().Reverse().Take(1000)), "newest 1000 preserve callback order");
+            var lines = File.ReadAllLines(Directory.GetFiles(folder, "*.jsonl").Single());
+            Check(lines.Length == saved.Count && lines.Select((line, index) => line.Contains(saved[index])).All(match => match), "disk records match accepted order");
+            for (int producer = 0; producer < 4; producer++)
+            {
+                int first = 0x10001000 + producer * 300;
+                var expected = Enumerable.Range(first, 300).Select(id => id.ToString("X8")).ToArray();
+                var actual = saved.Select(id => id.Substring(id.Length - 8)).Where(id => string.CompareOrdinal(id, expected[0]) >= 0 && string.CompareOrdinal(id, expected[299]) <= 0);
+                Check(actual.SequenceEqual(expected), "producer order " + producer);
+            }
+        }
+    }
+
     private static void SessionTotals()
     {
         var s = new SessionStats(); const uint me = 0x10000001;
@@ -292,6 +388,14 @@ internal static class Program
             Check(destroyed == 0 && hidden == 0, "no handle recreation or Hide");
             s.OverlayEnabled = true; s.Preview = true; s.Locked = false; overlay.ApplySettings(s);
             overlay.SetStats(new StatsSnapshot { InPvp = true, Kills = 11, DamageDealt = 1234567, DamageTaken = 987654 });
+            overlay.SetEntries(new[] { History(1) });
+            overlay.Update();
+            var dirty = new List<Rectangle>();
+            overlay.Invalidated += (sender, e) => dirty.Add(e.InvalidRect);
+            overlay.SetStats(new StatsSnapshot { InPvp = true, Kills = 11, DamageDealt = 1234568, DamageTaken = 987654 });
+            Check(dirty.Count == 1 && dirty[0].Bottom < 94, "counter-only redraw excludes history");
+            overlay.SetStats(new StatsSnapshot { InPvp = true, Kills = 11, DamageDealt = 1234568, DamageTaken = 987654 });
+            Check(dirty.Count == 1, "static totals skip redraw");
             using (var bitmap = new Bitmap(overlay.Width, overlay.Height)) { overlay.DrawToBitmap(bitmap, overlay.ClientRectangle); bitmap.Save(Path.Combine(artifacts, "overlay-ja.png")); }
         }
     }
@@ -303,6 +407,7 @@ internal static class Program
         {
             form.Controls.Add(control); form.Show(); Application.DoEvents();
             var tabs = FindTabs(control); Check(tabs.TabCount == 5, "all tabs " + lang);
+            CheckHistoryGrid(control, tabs, lang);
             for (int i = 0; i < tabs.TabCount; i++)
             {
                 tabs.SelectedIndex = i; Application.DoEvents();
@@ -318,6 +423,23 @@ internal static class Program
             Check(saved.Language == lang && tabs.TabCount == 3, "host language leaves standalone settings intact");
             form.Close();
         }
+    }
+    private static void CheckHistoryGrid(SettingsControl control, TabControl tabs, string lang)
+    {
+        var grid = (DataGridView)tabs.TabPages[1].Controls[0].Controls.OfType<DataGridView>().Single();
+        var items = Enumerable.Range(0, 1000).Select(i => History(i)).ToList();
+        items[1].Kind = "EstimatedAssist";
+        control.SetHistory(items);
+        Check(grid.RowCount == 0, "hidden grid defers creation");
+        tabs.SelectedIndex = 1;
+        Application.DoEvents();
+        Check(grid.RowCount == 999 && (string)grid[2, 998].Value == "Opponent 999" && (string)grid[1, 0].Value == Localization.Get(lang, "Kill"), "virtual history values and legacy assist filtering");
+        items[0] = History(1001);
+        control.SetHistory(items);
+        Check((string)grid[2, 0].Value == "Opponent 1001", "same-size snapshot refreshed");
+        control.SetHistory(new HistoryEntry[0]);
+        Check(grid.RowCount == 0, "virtual history clears");
+        tabs.SelectedIndex = 0;
     }
     private static TabControl FindTabs(Control root) { foreach (Control c in root.Controls) { if (c is TabControl) return (TabControl)c; var found = FindTabs(c); if (found != null) return found; } return null; }
     private static void Throws(Action action, string name) { try { action(); } catch { Check(true, name); return; } throw new Exception("Expected rejection: " + name); }

@@ -59,9 +59,10 @@ namespace PvPChronicle
             {
                 if (!accepting || pending.Count >= capacity) return false;
                 pending.Enqueue(entry);
+                // The worker drains queued batches without waiting between them.
+                if (pending.Count == 1) wake.Set();
+                return true;
             }
-            wake.Set();
-            return true;
         }
 
         internal bool StopAndFlush()

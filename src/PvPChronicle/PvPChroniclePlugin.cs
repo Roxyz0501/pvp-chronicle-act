@@ -28,7 +28,7 @@ namespace PvPChronicle
         private bool updateCheckRunning;
         private bool updatePreparationRunning;
         private bool stopped, acceptingLogs = true;
-        private int activeLogCallbacks;
+        private long acceptedLogs, completedLogs;
         private readonly object historyGate = new object();
         private readonly List<HistoryEntry> history = new List<HistoryEntry>();
         private HistoryWriter historyWriter;
@@ -71,12 +71,39 @@ namespace PvPChronicle
         public static string HistoryDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Advanced Combat Tracker", "PvPChronicle", "History");
         private void LogLineRead(bool isImport, LogLineEventArgs info)
         {
-            if (isImport || info == null || !TryEnterLogCallback()) return;
-            try { var line = (info.originalLogLine ?? "").Contains("|") ? info.originalLogLine : info.logLine; tracker.ProcessLine(line); stats.ProcessLine(line, tracker.PlayerId); }
-            finally { ExitLogCallback(); }
+            if (isImport || info == null) return;
+            ProcessCombatLine((info.originalLogLine ?? "").IndexOf('|') >= 0 ? info.originalLogLine : info.logLine);
         }
-        private bool TryEnterLogCallback() { lock (lifecycleGate) { if (!acceptingLogs) return false; activeLogCallbacks++; return true; } }
-        private void ExitLogCallback() { lock (lifecycleGate) { activeLogCallbacks--; if (activeLogCallbacks == 0) Monitor.PulseAll(lifecycleGate); } }
+
+        internal void ProcessCombatLine(string line)
+        {
+            // Keep attribution, enqueue and session changes in callback admission order.
+            lock (lifecycleGate)
+            {
+                if (!acceptingLogs) return;
+                var sequence = acceptedLogs++;
+                while (sequence != completedLogs) Monitor.Wait(lifecycleGate);
+            }
+            try { tracker.ProcessLine(line, stats); }
+            finally
+            {
+                lock (lifecycleGate)
+                {
+                    completedLogs++;
+                    if (completedLogs != acceptedLogs || !acceptingLogs) Monitor.PulseAll(lifecycleGate);
+                }
+            }
+        }
+
+        internal void DrainCombatLines()
+        {
+            lock (lifecycleGate)
+            {
+                acceptingLogs = false;
+                while (completedLogs != acceptedLogs) Monitor.Wait(lifecycleGate);
+            }
+            tracker.Recorded -= Recorded;
+        }
         private void Recorded(object sender, HistoryEntry e)
         {
             if (e.Kind == "Kill") stats.RecordKill();
@@ -86,11 +113,14 @@ namespace PvPChronicle
         {
             lock (historyGate)
             {
-                foreach (var entry in entries)
+                if (entries.Count == 1) history.Insert(0, entries[0]);
+                else
                 {
-                    history.Insert(0, entry);
-                    if (history.Count > 1000) history.RemoveAt(history.Count - 1);
+                    var newestFirst = new HistoryEntry[entries.Count];
+                    for (int i = 0; i < entries.Count; i++) newestFirst[entries.Count - 1 - i] = entries[i];
+                    history.InsertRange(0, newestFirst);
                 }
+                if (history.Count > 1000) history.RemoveRange(1000, history.Count - 1000);
             }
             Interlocked.Exchange(ref historyChanged, 1);
         }
@@ -107,8 +137,10 @@ namespace PvPChronicle
         {
             ApplyPendingUpdateResult();
             if (++bootstrapTicks >= 8) { bootstrapTicks = 0; BootstrapPlayer(); }
-            if (displayedPlayer != tracker.PlayerId) { RefreshHistory(); status.Text = Localization.Get(settings.EffectiveLanguage, tracker.PlayerId == 0 ? "Waiting" : "Started"); }
-            if (Interlocked.Exchange(ref historyChanged, 0) != 0) RefreshHistory();
+            bool playerChanged = displayedPlayer != tracker.PlayerId;
+            bool historyUpdated = Interlocked.Exchange(ref historyChanged, 0) != 0;
+            if (playerChanged || historyUpdated) RefreshHistory();
+            if (playerChanged) status.Text = Localization.Get(settings.EffectiveLanguage, displayedPlayer == 0 ? "Waiting" : "Started");
             RefreshHistoryStatus();
             overlay.SetStats(stats.Snapshot());
         }
@@ -269,9 +301,9 @@ namespace PvPChronicle
         {
             lock (lifecycleGate) acceptingLogs = false;
             stopped = true;
-            ActGlobals.oFormActMain.OnLogLineRead -= LogLineRead; tracker.Recorded -= Recorded;
+            ActGlobals.oFormActMain.OnLogLineRead -= LogLineRead;
             pump.Stop(); settingsTimer.Stop();
-            lock (lifecycleGate) while (activeLogCallbacks != 0) Monitor.Wait(lifecycleGate);
+            DrainCombatLines();
             var historyFlushed = historyWriter.StopAndFlush();
             pump.Dispose(); settingsTimer.Dispose();
             updateCancellation.Cancel();

@@ -18,6 +18,8 @@ namespace PvPChronicle
         private readonly DataGridView historyGrid = new DataGridView { Dock = DockStyle.Fill, ReadOnly = true, AllowUserToAddRows = false, AllowUserToDeleteRows = false, RowHeadersVisible = false, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill, BackgroundColor = Color.White, BorderStyle = BorderStyle.None, SelectionMode = DataGridViewSelectionMode.FullRowSelect };
         private readonly Button openHistory = new Button { AutoSize = true, Height = 32 };
         private System.Collections.Generic.List<HistoryEntry> history = new System.Collections.Generic.List<HistoryEntry>();
+        private readonly System.Collections.Generic.List<HistoryEntry> visibleHistory = new System.Collections.Generic.List<HistoryEntry>();
+        private bool historyDirty;
         public event EventHandler OpenHistoryRequested;
         private readonly PluginLanguagePage language;
         private readonly PluginUpdatePage updateTab;
@@ -56,6 +58,9 @@ namespace PvPChronicle
             var historyLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Color.White };
             historyLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44)); historyLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             Secondary(openHistory); openHistory.Click += delegate { OpenHistoryRequested?.Invoke(this, EventArgs.Empty); };
+            historyGrid.VirtualMode = true;
+            historyGrid.CellValueNeeded += HistoryCellValueNeeded;
+            historyGrid.VisibleChanged += delegate { RefreshHistoryGrid(); };
             historyLayout.Controls.Add(openHistory, 0, 0); historyLayout.Controls.Add(historyGrid, 0, 1); historyTab.Controls.Add(historyLayout);
             tabs.TabPages.Add(settingsTab); tabs.TabPages.Add(historyTab); tabs.TabPages.Add(language); tabs.TabPages.Add(updateTab); tabs.TabPages.Add(supportTab);
             var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = BackColor };
@@ -152,10 +157,43 @@ namespace PvPChronicle
 
         public void SetHistory(System.Collections.Generic.IEnumerable<HistoryEntry> entries)
         {
-            history = new System.Collections.Generic.List<HistoryEntry>(entries);
-            historyGrid.Columns.Clear();
-            foreach (var key in new[] { "Time", "Kind", "Target", "LastAction" }) { var column = new DataGridViewTextBoxColumn { HeaderText = T(key), MinimumWidth = 140, SortMode = DataGridViewColumnSortMode.NotSortable }; historyGrid.Columns.Add(column); }
-            foreach (var entry in history) if (entry.ShouldDisplay(settings.RecordAssists)) historyGrid.Rows.Add(entry.Timestamp.ToLocalTime().ToString("MM-dd HH:mm:ss"), T(entry.Kind), entry.TargetName, string.IsNullOrWhiteSpace(entry.ActionName) ? T("Unknown") : entry.ActionName);
+            if (!ReferenceEquals(entries, history)) history = new System.Collections.Generic.List<HistoryEntry>(entries);
+            historyDirty = true;
+            RefreshHistoryGrid();
+        }
+
+        private void RefreshHistoryGrid()
+        {
+            if (!historyDirty || historyGrid.IsDisposed || !historyGrid.Visible) return;
+            historyDirty = false;
+            visibleHistory.Clear();
+            foreach (var entry in history)
+                if (entry.ShouldDisplay(settings.RecordAssists)) visibleHistory.Add(entry);
+
+            var keys = new[] { "Time", "Kind", "Target", "LastAction" };
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (historyGrid.Columns.Count == i)
+                    historyGrid.Columns.Add(new DataGridViewTextBoxColumn { MinimumWidth = 140, SortMode = DataGridViewColumnSortMode.NotSortable });
+                historyGrid.Columns[i].HeaderText = T(keys[i]);
+            }
+            historyGrid.RowCount = visibleHistory.Count;
+            if (visibleHistory.Count > 0 && historyGrid.FirstDisplayedScrollingRowIndex > 0)
+                historyGrid.FirstDisplayedScrollingRowIndex = 0;
+            historyGrid.Invalidate();
+        }
+
+        private void HistoryCellValueNeeded(object sender, DataGridViewCellValueEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.RowIndex >= visibleHistory.Count) return;
+            var entry = visibleHistory[e.RowIndex];
+            switch (e.ColumnIndex)
+            {
+                case 0: e.Value = entry.Timestamp.ToLocalTime().ToString("MM-dd HH:mm:ss"); break;
+                case 1: e.Value = T(entry.Kind); break;
+                case 2: e.Value = entry.TargetName; break;
+                case 3: e.Value = string.IsNullOrWhiteSpace(entry.ActionName) ? T("Unknown") : entry.ActionName; break;
+            }
         }
 
         private void SetUpdateMessage(string key, params object[] args) { updateMessageKey = key; updateMessageArgs = args ?? new object[0]; RefreshUpdateMessage(); }

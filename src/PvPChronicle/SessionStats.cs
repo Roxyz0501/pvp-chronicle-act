@@ -40,18 +40,22 @@ namespace PvPChronicle
         public void RecordKill() { lock (gate) if (inPvp) kills++; }
         public void ProcessLine(string line, uint playerId)
         {
-            if (string.IsNullOrWhiteSpace(line) || line.Length > 32768) return;
-            var f = line.Split('|'); DateTimeOffset time; uint source, target, zone;
-            if (f.Length < 3 || !DateTimeOffset.TryParse(f[1], CultureInfo.InvariantCulture, DateTimeStyles.None, out time)) return;
+            if (CombatLogLine.TryParse(line, playerId, out var parsed)) Apply(parsed, playerId);
+        }
+
+        internal void Apply(CombatLogLine line, uint playerId)
+        {
+            var f = line.Fields;
+            uint source, target, zone;
             lock (gate)
             {
                 SetPlayer(playerId);
-                if (f[0] == "01" && Hex(f[2], out zone)) { EnterZone(zone); return; }
+                if (line.Type == "01" && Hex(f[2], out zone)) { EnterZone(zone); return; }
                 if (!inPvp || player == 0) return;
-                if (f[0] != "21" && f[0] != "22" && f[0] != "24") return;
-                if (!seen.Add(line)) return;
-                recent.Enqueue(line); if (recent.Count > 4096) seen.Remove(recent.Dequeue());
-                if (f[0] == "24")
+                if (line.Type != "21" && line.Type != "22" && line.Type != "24") return;
+                if (!seen.Add(line.Raw)) return;
+                recent.Enqueue(line.Raw); if (recent.Count > 4096) seen.Remove(recent.Dequeue());
+                if (line.Type == "24")
                 {
                     uint amount;
                     if (f.Length < 7 || f[4] != "DoT" || !Hex(f[2], out target) || !Hex(f[6], out amount)) return;
@@ -59,18 +63,8 @@ namespace PvPChronicle
                     if (f.Length > 18 && Hex(f[17], out source) && source == player) dealt += amount;
                     return;
                 }
-                if (f.Length < 24 || !Hex(f[2], out source) || !Hex(f[6], out target) || (source != player && target != player)) return;
-                bool reflected = false;
-                for (int i = 8; i < 24; i += 2)
-                {
-                    uint flags; long amount;
-                    if (!Hex(f[i], out flags)) continue;
-                    var type = flags & 0xff;
-                    if (type == 0x1d) reflected = true;
-                    if ((type != 3 && type != 5 && type != 6) || reflected || (flags & 0x80000000) != 0 || !FfxivAmountDecoder.TryDecode(f[i + 1], out amount)) continue;
-                    if (source == player) dealt += amount;
-                    if (target == player) taken += amount;
-                }
+                if (line.Source == player) dealt += line.Damage;
+                if (line.Target == player) taken += line.Damage;
             }
         }
         private static bool Hex(string s, out uint value) => uint.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);

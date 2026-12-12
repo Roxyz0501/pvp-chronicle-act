@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 
 namespace PvPChronicle
 {
@@ -30,6 +29,9 @@ namespace PvPChronicle
         private readonly object gate = new object();
         private readonly Dictionary<uint, Attack> attacks = new Dictionary<uint, Attack>();
         private readonly Dictionary<uint, DateTimeOffset> deaths = new Dictionary<uint, DateTimeOffset>();
+        private static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(60);
+        private readonly List<uint> expired = new List<uint>();
+        private DateTimeOffset oldest = DateTimeOffset.MaxValue;
         private uint playerId;
         private string playerName = "", zone = "";
         private int assistWindowSeconds = 10;
@@ -45,64 +47,95 @@ namespace PvPChronicle
         {
             lock (gate)
             {
-                if (id != playerId) { attacks.Clear(); deaths.Clear(); playerName = ""; }
+                if (id != playerId) { attacks.Clear(); deaths.Clear(); oldest = DateTimeOffset.MaxValue; playerName = ""; }
                 playerId = IsPlayer(id) ? id : 0;
                 if (name != null) playerName = name;
             }
         }
 
-        public bool ProcessLine(string line)
+        public bool ProcessLine(string line) => ProcessLine(line, null);
+
+        internal bool ProcessLine(string line, SessionStats stats)
         {
-            if (string.IsNullOrWhiteSpace(line) || line.Length > 32768) return false;
-            var f = line.Split('|');
-            DateTimeOffset time;
-            if (f.Length < 3 || !DateTimeOffset.TryParse(f[1], CultureInfo.InvariantCulture, DateTimeStyles.None, out time)) return false;
-            HistoryEntry entry = null;
+            CombatLogLine parsed;
+            HistoryEntry entry;
+            uint player;
+            bool handled;
             lock (gate)
             {
-                uint target, source;
-                if (f[0] == "02" && f.Length >= 4 && Hex(f[2], out source)) { SetPlayer(source, f[3]); return true; }
-                if (f[0] == "01" && f.Length >= 4) { zone = f[3]; attacks.Clear(); deaths.Clear(); return true; }
-                if (playerId == 0) return false;
-                foreach (var id in attacks.Where(x => time - x.Value.Time > TimeSpan.FromSeconds(60)).Select(x => x.Key).ToArray()) attacks.Remove(id);
-                foreach (var id in deaths.Where(x => time - x.Value > TimeSpan.FromSeconds(60)).Select(x => x.Key).ToArray()) deaths.Remove(id);
-                if ((f[0] == "21" || f[0] == "22") && f.Length >= 24 && Hex(f[2], out source) && source == playerId && Hex(f[6], out target) && IsPlayer(target) && target != playerId)
-                {
-                    bool reflected = false, damage = false;
-                    for (int i = 8; i < 24; i += 2)
-                    {
-                        uint flags; long amount;
-                        if (!Hex(f[i], out flags)) continue;
-                        var type = flags & 0xff;
-                        if (type == 0x1d) reflected = true;
-                        if ((type == 3 || type == 5 || type == 6) && !reflected && (flags & 0x80000000) == 0 && FfxivAmountDecoder.TryDecode(f[i + 1], out amount) && amount > 0) damage = true;
-                    }
-                    if (!damage) return false;
-                    DateTimeOffset died;
-                    if (deaths.TryGetValue(target, out died) && time <= died) return false;
-                    Attack previous;
-                    if (!attacks.TryGetValue(target, out previous) || time >= previous.Time)
-                        attacks[target] = new Attack { Time = time, Id = f[4], Name = f[5] };
-                    return true;
-                }
-                if (f[0] != "25" || f.Length < 6 || !Hex(f[2], out target) || !IsPlayer(target) || target == playerId || !Hex(f[4], out source)) return false;
-                DateTimeOffset lastDeath;
-                if (deaths.TryGetValue(target, out lastDeath) && time <= lastDeath.AddSeconds(2)) return false;
-                Attack hit;
-                attacks.TryGetValue(target, out hit);
-                var recent = hit != null && time >= hit.Time && (time - hit.Time).TotalSeconds <= assistWindowSeconds;
-                deaths[target] = time;
-                if (hit == null || time >= hit.Time) attacks.Remove(target);
-                // Player-to-player death attribution avoids counting PvE NPC kills and unrelated ally deaths.
-                if (source != playerId && (!recordAssists || !recent || !IsPlayer(source) || source == target || !IsConfirmedAlly(source))) return false;
-                entry = new HistoryEntry { Id = time.ToString("o") + ":" + playerId.ToString("X8") + ":" + target.ToString("X8"),
-                    Timestamp = time, Kind = source == playerId ? "Kill" : "EstimatedAssist", PlayerId = playerId, PlayerName = playerName,
-                    TargetId = target, TargetName = f[3], KillerId = source, KillerName = f[5], Zone = zone,
-                    ActionId = recent ? hit.Id : null, ActionName = recent ? hit.Name : null, ActionTimestamp = recent ? (DateTimeOffset?)hit.Time : null,
-                    AssistWindowSeconds = assistWindowSeconds, KillerWasAlly = source != playerId };
+                if (!CombatLogLine.TryParse(line, playerId, out parsed)) return false;
+                handled = Apply(parsed, out entry);
+                player = playerId;
             }
-            Recorded?.Invoke(this, entry);
+            if (entry != null) Recorded?.Invoke(this, entry);
+            stats?.Apply(parsed, player);
+            return handled;
+        }
+
+        private bool Apply(CombatLogLine line, out HistoryEntry entry)
+        {
+            entry = null;
+            var f = line.Fields;
+            var time = line.Time;
+            uint target, source;
+            if (line.Type == "02" && f.Length >= 4 && Hex(f[2], out source)) { SetPlayer(source, f[3]); return true; }
+            if (line.Type == "01" && f.Length >= 4) { zone = f[3]; attacks.Clear(); deaths.Clear(); oldest = DateTimeOffset.MaxValue; return true; }
+            if (playerId == 0) return false;
+            Expire(time);
+            if (line.Type == "21" || line.Type == "22")
+            {
+                target = line.Target;
+                if (line.Source != playerId || !IsPlayer(target) || target == playerId || line.Damage == 0) return false;
+                DateTimeOffset died;
+                if (deaths.TryGetValue(target, out died) && time <= died) return false;
+                Attack previous;
+                if (!attacks.TryGetValue(target, out previous) || time >= previous.Time)
+                {
+                    attacks[target] = new Attack { Time = time, Id = line.ActionId, Name = line.ActionName };
+                    if (time < oldest) oldest = time;
+                }
+                return true;
+            }
+            if (line.Type != "25" || f.Length < 6 || !Hex(f[2], out target) || !IsPlayer(target) || target == playerId || !Hex(f[4], out source)) return false;
+            DateTimeOffset lastDeath;
+            if (deaths.TryGetValue(target, out lastDeath) && time - lastDeath <= TimeSpan.FromSeconds(2)) return false;
+            Attack hit;
+            attacks.TryGetValue(target, out hit);
+            var recent = hit != null && time >= hit.Time && (time - hit.Time).TotalSeconds <= assistWindowSeconds;
+            deaths[target] = time;
+            if (time < oldest) oldest = time;
+            if (hit == null || time >= hit.Time) attacks.Remove(target);
+            // Player-to-player death attribution avoids counting PvE NPC kills and unrelated ally deaths.
+            if (source != playerId && (!recordAssists || !recent || !IsPlayer(source) || source == target || !IsConfirmedAlly(source))) return false;
+            entry = new HistoryEntry { Id = time.ToString("o") + ":" + playerId.ToString("X8") + ":" + target.ToString("X8"),
+                Timestamp = time, Kind = source == playerId ? "Kill" : "EstimatedAssist", PlayerId = playerId, PlayerName = playerName,
+                TargetId = target, TargetName = f[3], KillerId = source, KillerName = f[5], Zone = zone,
+                ActionId = recent ? hit.Id : null, ActionName = recent ? hit.Name : null, ActionTimestamp = recent ? (DateTimeOffset?)hit.Time : null,
+                AssistWindowSeconds = assistWindowSeconds, KillerWasAlly = source != playerId };
             return true;
+        }
+
+        // A replacement or removal may leave an earlier lower bound. Recompute
+        // it on the next expiry scan. All valid timestamps advance expiry,
+        // including unrelated logs and logs followed by out-of-order events.
+        private void Expire(DateTimeOffset time)
+        {
+            if (time - oldest <= Lifetime) return;
+            oldest = DateTimeOffset.MaxValue;
+            foreach (var hit in attacks)
+            {
+                if (time - hit.Value.Time > Lifetime) expired.Add(hit.Key);
+                else if (hit.Value.Time < oldest) oldest = hit.Value.Time;
+            }
+            foreach (var id in expired) attacks.Remove(id);
+            expired.Clear();
+            foreach (var death in deaths)
+            {
+                if (time - death.Value > Lifetime) expired.Add(death.Key);
+                else if (death.Value < oldest) oldest = death.Value;
+            }
+            foreach (var id in expired) deaths.Remove(id);
+            expired.Clear();
         }
         private static bool IsPlayer(uint id) => id >= 0x10000000 && id < 0x20000000;
         private bool IsConfirmedAlly(uint id) { try { return allyCheck != null && allyCheck(playerId, id); } catch { return false; } }
